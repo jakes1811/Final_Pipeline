@@ -1,0 +1,25 @@
+{
+    "batch_id": "batch_f299202482ae16e0",
+    "status": "COMMITTED",
+    "bronze_files": [
+        "news_20261119T090215860971Z_311092d8.parquet",
+        "news_20261119T090215968523Z_fc80ce3f.parquet",
+        "news_20261119T095022765784Z_c9fb2cfe.parquet",
+        "news_20261123T062449847877Z_e3021b30.parquet",
+        "news_20261124T103805445816Z_98e9514b.parquet",
+        "news_20261124T105727982099Z_5d6ec52b.parquet",
+        "news_20261124T105728021895Z_0696c64a.parquet"
+    ],
+    "processed_article_ids": [
+        "05345736a5c249849965580aba4642ed68ed23c1064ebc2702c5c89b7cc976e1",
+        "05cd0e55ae4e41f3000ee233fd8c8c9e0ffd5645d2d9f11095c317d0b8483590",
+        "17df96519952efd7e855e1b7f5bafa2e55bcfec7b907856959d116983a981221",
+        "3c96c6afa5ff7ab2b8f73b16cf293d6c1330b6f454ab3e990740792b0a3ba98e",
+        "40baa20ae6adbf8b1cf20208aa27f8c1c4c8daf0e96a96c956fbacae65d7f992",
+        "58c76f6db2268382b357a9385f47cd97c5105acc257338665595f41bc257c1e8",
+        "804ef0e8120f18c14609e834af56421a67bd6cfd1871f0a3545be2b79faaf870",
+        "a8c04a264be409997ffbeada20fdb9ef42cffdba51ca115ae7a31c773a556a97",
+        "d35a3febed290bf57a245df822d9fb0153f06973ccc0799bdffd2f60266ee897",
+        "d688d367f2f86638fc61738e01c97873b2e99cb536cbf846c56571b63f4d5134"
+    ]
+}

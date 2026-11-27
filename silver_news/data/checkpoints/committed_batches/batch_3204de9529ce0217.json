@@ -1,0 +1,14 @@
+{
+    "batch_id": "batch_3204de9529ce0217",
+    "status": "COMMITTED",
+    "bronze_files": [
+        "news_20261124T044758050228Z_2b176773.parquet",
+        "news_20261124T044758510148Z_43df4724.parquet"
+    ],
+    "processed_article_ids": [
+        "51a78e4c8902ff1d192113b4427ca206b3e7b99a66cd24284c7e6c48d0955a46",
+        "53136b844f8f768203e5ab364f8acc7d8b8429d2329a9536069bb24441648f0a",
+        "5d9788b7de2b1a9fc983d914cfed125bb3cf6956d72cafd3b9e83fd9baa8ec30",
+        "ecad9b6682d721fe9b38840ea6268fb48de4237e24e23b36fa9e42dacd3aa787"
+    ]
+}

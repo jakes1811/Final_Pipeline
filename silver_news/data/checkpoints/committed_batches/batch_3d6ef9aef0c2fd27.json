@@ -1,0 +1,12 @@
+{
+    "batch_id": "batch_3d6ef9aef0c2fd27",
+    "status": "COMMITTED",
+    "bronze_files": [
+        "news_20261123T094045543120Z_3120ff53.parquet",
+        "news_20261123T094045689772Z_52f3e827.parquet"
+    ],
+    "processed_article_ids": [
+        "a76d19c21c49a349345b553f718244708c9e7659ba1a3954c4985524fffc4176",
+        "b1797a61220e3285f96a2020d793d9e9b3bebb514baa5ccf3f68a6e47992cbc8"
+    ]
+}
