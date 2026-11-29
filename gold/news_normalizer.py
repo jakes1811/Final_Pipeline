@@ -1,4 +1,3 @@
-
 """Normalize immutable Silver news Parquet batches for Spark streaming.
 
 Silver writes one Parquet file per batch. Some files contain nanosecond
@@ -148,6 +147,11 @@ class NewsSilverNormalizer:
             ("source", "publisher")
         )
 
+        url_col = self._first_column(
+            frame,
+            ("url", "article_url", "link")
+        )
+
         sentiment_col = self._first_column(
             frame,
             ("sentiment", "sentiment_label", "label")
@@ -279,6 +283,19 @@ class NewsSilverNormalizer:
         else:
             rows["source"] = None
 
+        if url_col:
+
+            rows["url"] = (
+                frame.loc[original_index, url_col]
+                .astype("string")
+                .str.strip()
+                .replace("", pd.NA)
+                .to_numpy()
+            )
+
+        else:
+            rows["url"] = pd.NA
+
         if sentiment_col:
 
             rows["sentiment"] = (
@@ -403,6 +420,7 @@ class NewsSilverNormalizer:
                 "symbol",
                 "headline",
                 "source",
+                "url",
                 "published_at",
                 "event_time",
                 "sentiment",

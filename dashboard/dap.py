@@ -294,7 +294,13 @@ def news_feed(df, height=430):
     for r in df.itertuples():
         label=str(r.sentiment).title() if pd.notna(r.sentiment) else 'Unknown'
         css={'Positive':'pill-pos','Negative':'pill-neg'}.get(label,'pill-neu')
-        parts.append(f'<div class="news-item"><div class="news-head">{escape(str(r.headline))}</div><div class="news-meta">{escape(str(r.symbol))} · {escape(str(r.source))} · {fmt_time(r.published_at)} &nbsp; <span class="{css}">{escape(label)}</span></div></div>')
+        headline = escape(str(r.headline))
+        raw_url = getattr(r, 'url', None)
+        if raw_url is not None and pd.notna(raw_url):
+            raw_url = str(raw_url).strip()
+            if raw_url.lower().startswith(('http://', 'https://')):
+                headline = f'<a href="{escape(raw_url, quote=True)}" target="_blank" rel="noopener noreferrer">{headline}</a>'
+        parts.append(f'<div class="news-item"><div class="news-head">{headline}</div><div class="news-meta">{escape(str(r.symbol))} · {escape(str(r.source))} · {fmt_time(r.published_at)} &nbsp; <span class="{css}">{escape(label)}</span></div></div>')
     st.markdown(f'<div style="max-height:{height}px;overflow-y:auto;padding-right:9px">'+''.join(parts)+'</div>',unsafe_allow_html=True)
 
 
@@ -327,7 +333,7 @@ AUDIT_ALIASES={
 
 
 def audit_data():
-    meta=read_sql("SELECT table_schema, table_name, column_name FROM information_schema.columns WHERE table_schema NOT IN ('pg_catalog','information_schema') AND table_schema NOT LIKE 'pg_toast%' ORDER BY table_schema, table_name, ordinal_position")
+    meta=read_sql("SELECT table_schema, table_name, column_name FROM information_schema.columns WHERE table_schema NOT IN ('pg_catalog','information_schema') AND table_schema NOT LIKE 'pg_toast%%' ORDER BY table_schema, table_name, ordinal_position")
     candidates=[]
     override=env('FINTEL_PG_AUDIT_TABLE','')
     for (schema,name),g in meta.groupby(['table_schema','table_name']):
@@ -444,6 +450,14 @@ with analytics:
         st.dataframe(v,hide_index=True,use_container_width=True,height=340,column_config={'Associated news':st.column_config.TextColumn(width='large'),'Processed window (IST)':st.column_config.TextColumn(width='large'),'Price (₹)':st.column_config.NumberColumn(format='₹ %.2f'),'Gold score':st.column_config.NumberColumn(format='%.3f')})
         if symbol and v.empty: st.caption('No joined records yet. No artificial price/news matches are created.')
     with st.container(border=True):
-        heading('All Company News','Article-level FinBERT output · includes articles not yet associated with a stock window'); news_feed(nn)
+        if symbol:
+            heading('Selected Company News', f'{symbol} · Article-level FinBERT output · includes articles not yet associated with a stock window')
+            if nn.empty:
+                st.info(f'No article-level news is available for {symbol}.')
+            else:
+                news_feed(nn)
+        else:
+            heading('Selected Company News','Choose a company to view article-level FinBERT output')
+            st.info('Select a company above to view its news.')
 with audit:
     audit_view()

@@ -18,7 +18,7 @@ TABLE_CONFIG = {
     },
     "gold_news_sentiment": {
         "columns": [
-            "article_id", "symbol", "headline", "source", "published_at", "event_time",
+            "article_id", "symbol", "headline", "source", "url", "published_at", "event_time",
             "sentiment", "sentiment_score", "positive_score", "negative_score",
             "neutral_score", "processed_at",
         ],
@@ -54,14 +54,13 @@ TABLE_CONFIG = {
 }
 
 
-def _normalize_timestamp(value):
+def normalize_timestamp(value):
     """
-    Convert Python datetime values to timezone-aware UTC before PostgreSQL writes.
+    Convert Python datetime values to timezone-aware UTC.
 
-    Gold's Spark session must use spark.sql.session.timeZone=UTC. Spark values
-    collected as naive Python datetimes are therefore interpreted as UTC here.
-    Already-aware values are converted to UTC without changing their instant.
-    Non-datetime values are returned unchanged.
+    Naive Spark datetime values are interpreted as UTC because Gold's Spark
+    session is configured with spark.sql.session.timeZone=UTC. Already-aware
+    values are converted to UTC without changing their instant.
     """
     if isinstance(value, datetime):
         if value.tzinfo is None:
@@ -69,6 +68,10 @@ def _normalize_timestamp(value):
         return value.astimezone(timezone.utc)
 
     return value
+
+
+# Backward-compatible private name used by existing Gold persistence helpers.
+_normalize_timestamp = normalize_timestamp
 
 
 def _write_partition(schema_name, table_name, columns, key_columns, id_column, rows):
@@ -351,8 +354,8 @@ def fetch_latest_news_for_windows(stock_windows):
     Return the latest news available at each stock window's end time.
 
     Each input item must contain symbol, window_start and window_end.
-    News is selected independently per symbol and per stock window:
-        news.event_time <= stock_window.window_end
+    News is selected independently per symbol and per stock window using:
+        COALESCE(news.event_time, news.published_at) <= stock_window.window_end
     There is deliberately no age/expiry filter.
 
     A LEFT JOIN LATERAL in PostgreSQL guarantees one result for every stock
@@ -388,7 +391,7 @@ def fetch_latest_news_for_windows(stock_windows):
             n.headline,
             n.sentiment,
             n.sentiment_score,
-            n.event_time AS latest_news_time
+            n.effective_news_time AS latest_news_time
         FROM stock_windows s
         LEFT JOIN LATERAL (
             SELECT
@@ -396,11 +399,13 @@ def fetch_latest_news_for_windows(stock_windows):
                 headline,
                 sentiment,
                 sentiment_score,
-                event_time
+                COALESCE(event_time, published_at) AS effective_news_time
             FROM {schema}.{news_table}
             WHERE symbol = s.symbol
-              AND event_time <= s.window_end
-            ORDER BY event_time DESC, processed_at DESC, article_id DESC
+              AND COALESCE(event_time, published_at) <= s.window_end
+            ORDER BY COALESCE(event_time, published_at) DESC,
+                     processed_at DESC,
+                     article_id DESC
             LIMIT 1
         ) n ON TRUE
     """).format(

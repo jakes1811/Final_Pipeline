@@ -38,6 +38,7 @@ NEWS_SCHEMA = StructType([
     StructField("symbol", StringType(), True),
     StructField("headline", StringType(), True),
     StructField("source", StringType(), True),
+    StructField("url", StringType(), True),
     StructField("published_at", TimestampType(), True),
     StructField("event_time", TimestampType(), True),
     StructField("sentiment", StringType(), True),
@@ -88,6 +89,11 @@ def _build_news_events(news_raw: DataFrame) -> DataFrame:
         "Normalized News Silver",
     )
 
+    effective_news_time = F.coalesce(
+        F.col("event_time").cast("timestamp"),
+        F.col("published_at").cast("timestamp"),
+    )
+
     return (
         news_raw
         .select(
@@ -95,6 +101,7 @@ def _build_news_events(news_raw: DataFrame) -> DataFrame:
             F.upper(F.trim(F.col("symbol"))).alias("symbol"),
             F.col("headline").cast("string").alias("headline"),
             F.col("source").cast("string").alias("source"),
+            F.coalesce(F.col("url").cast("string"), F.lit(None).cast("string")).alias("url"),
             F.col("published_at").cast("timestamp").alias("published_at"),
             F.col("event_time").cast("timestamp").alias("event_time"),
             F.col("sentiment").cast("string").alias("sentiment"),
@@ -106,7 +113,7 @@ def _build_news_events(news_raw: DataFrame) -> DataFrame:
         )
         .where(F.col("article_id").isNotNull() & (F.length("article_id") > 0))
         .where(F.col("symbol").isNotNull() & (F.length("symbol") > 0))
-        .where(F.col("event_time").isNotNull())
+        .where(effective_news_time.isNotNull())
     )
 
 
@@ -265,7 +272,10 @@ def _process_integrated_batch(df: DataFrame, batch_id: int, run_id: str):
         LOGGER.info("INTEGRATED batch=%s: fetched latest_news=%s", batch_id, len(latest_news))
 
         news_by_key = {
-            (item["symbol"], item["window_start"]): item
+            (
+                str(item["symbol"]).strip().upper(),
+                gold_storage.normalize_timestamp(item["window_start"]),
+            ): item
             for item in latest_news
         }
 
@@ -273,7 +283,11 @@ def _process_integrated_batch(df: DataFrame, batch_id: int, run_id: str):
         enriched = []
         for row in stock_rows:
             record = row.asDict(recursive=True)
-            news = news_by_key.get((record["symbol"], record["window_start"]), {})
+            stock_key = (
+                str(record["symbol"]).strip().upper(),
+                gold_storage.normalize_timestamp(record["window_start"]),
+            )
+            news = news_by_key.get(stock_key, {})
 
             article_id = news.get("article_id")
             sentiment_score = news.get("avg_sentiment")
@@ -442,7 +456,7 @@ def start_gold(spark, run_id: str):
     )
 
     news_output = news_events.withColumn("processed_at", F.current_timestamp()).select(
-        "article_id", "symbol", "headline", "source", "published_at", "event_time",
+        "article_id", "symbol", "headline", "source", "url", "published_at", "event_time",
         "sentiment", "sentiment_score", "positive_score", "negative_score",
         "neutral_score", "processed_at",
     )
