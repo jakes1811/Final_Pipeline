@@ -47,19 +47,35 @@ Thumbs.db
 Newfolder/
 silver_news/models/
 
-# Delta Lake
-_delta_log/
+#parquet files
+*.parquet
+
+#delta log files
 **/_delta_log/
 
-# Spark checkpoints
-checkpoints/
+# Spark checkpoints and runtime state
 **/checkpoints/
-
-# Delta CRC files
+**/checkpoint/
+**/spark_tmp/
+**/state/
+ 
+# Delta Lake transaction logs
+**/_delta_log/
+ 
+# CRC and checksum files
 *.crc
+*.crc.crc
+ 
+# Runtime producer state and metrics
+**/producer_state/
+**/committed_batches/
+**/news_checkpoint.json
+**/last_checkpoint*
+**/phase1_producer_timing.csv
 
-# Generated Silver/Gold/Bronze data
-Market_ticker/silver/data/
-Market_ticker/silver/checkpoints/
-data/gold/
-data/gold_v4/
+data/audit/
+
+**/metrics/*.csv
+
+**/producer_state/
+**/news_checkpoint.json
