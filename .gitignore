@@ -46,3 +46,20 @@ Thumbs.db
 
 Newfolder/
 silver_news/models/
+
+# Delta Lake
+_delta_log/
+**/_delta_log/
+
+# Spark checkpoints
+checkpoints/
+**/checkpoints/
+
+# Delta CRC files
+*.crc
+
+# Generated Silver/Gold/Bronze data
+Market_ticker/silver/data/
+Market_ticker/silver/checkpoints/
+data/gold/
+data/gold_v4/

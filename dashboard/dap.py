@@ -217,7 +217,7 @@ def get_connection():
         user=PG_USER,
         password=PG_PASSWORD,
         connect_timeout=8,
-        options="-c timezone=Asia/Kolkata",
+        options="-c timezone=UTC",
     )
  
  
@@ -232,6 +232,30 @@ def table(name: str) -> str:
  
  
 IST = ZoneInfo('Asia/Kolkata')
+
+
+def to_ist_display(value):
+    """Convert stored timestamps to IST for display only; UTC-naive values are UTC."""
+    if pd.isna(value):
+        return pd.NaT
+
+    timestamp = pd.Timestamp(value)
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.tz_localize('UTC')
+
+    return timestamp.tz_convert(IST)
+
+
+def to_computed_at_ist(value):
+    """Display computed_at as its stored wall-clock time in Asia/Kolkata."""
+    if pd.isna(value):
+        return pd.NaT
+
+    timestamp = pd.Timestamp(value)
+    timestamp = timestamp.tz_localize(None) if timestamp.tzinfo is not None else timestamp
+    return timestamp.tz_localize(IST)
+
+
 st.markdown('''<style>
 [data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"] {display:none;}
 [data-testid="stVerticalBlockBorderWrapper"], [data-testid="stVerticalBlock"][style*="border"] {background:white;border-radius:13px;}
@@ -253,21 +277,36 @@ def load(name, symbol=None):
         query += ' WHERE UPPER(symbol) = %s'
         params = (symbol,)
     df = read_sql(query, params).copy()
-    for c in ('published_at','processed_at','window_start','window_end','computed_at','latest_news_time','created_at','started_at','completed_at'):
+    for c in ('published_at','processed_at','window_start','window_end','latest_news_time','created_at','started_at','completed_at'):
         if c in df:
-            # PostgreSQL session is IST. Naive timestamps are assumed to be IST.
-            def convert(v):
-                if pd.isna(v): return pd.NaT
-                t = pd.Timestamp(v)
-                return t.tz_localize(IST) if t.tzinfo is None else t.tz_convert(IST)
-            df[c] = pd.to_datetime(df[c].map(convert), utc=True).dt.tz_convert(IST)
+            df[c] = df[c].map(to_ist_display)
+    if 'computed_at' in df:
+        df['computed_at'] = df['computed_at'].map(to_computed_at_ist)
     for c in ('price_first','price_last','price_high','price_low','price_change_pct','day_change_pct','avg_sentiment','sentiment_score','tick_count'):
         if c in df: df[c] = pd.to_numeric(df[c], errors='coerce')
     return df
 
 
 def fmt_time(v):
-    return v.strftime('%d %b %Y, %H:%M:%S') + ' IST' if pd.notna(v) else '—'
+    if pd.isna(v):
+        return '—'
+    t = pd.Timestamp(v)
+    if t.tzinfo is None:
+        t = t.tz_localize('UTC').tz_convert(IST)
+    elif str(t.tzinfo) != 'Asia/Kolkata':
+        t = t.tz_convert(IST)
+    return t.strftime('%d %b %Y, %H:%M:%S') + ' IST'
+
+
+def fmt_computed_at(v):
+    if pd.isna(v):
+        return '—'
+    t = pd.Timestamp(v)
+    if t.tzinfo is None:
+        t = t.tz_localize(IST)
+    elif str(t.tzinfo) != 'Asia/Kolkata':
+        t = t.tz_convert(IST)
+    return t.strftime('%d %b %Y, %H:%M:%S') + ' IST'
 
 
 def fmt_window(a,b):
@@ -315,9 +354,9 @@ def chart(stock, joined, symbol):
     fig.add_trace(go.Scatter(x=j.get('window_end',[]),y=j.get('avg_sentiment',[]),name='Associated news sentiment',mode='lines+markers',line=dict(color='#dc8b24',width=2),text=j.get('headline_hover',[]),hovertemplate='%{text}<br>Sentiment: %{y:.3f}<extra></extra>',connectgaps=False),secondary_y=True)
     fig.update_yaxes(title_text='Stock price (₹)',secondary_y=False,gridcolor='#e7edf5')
     fig.update_yaxes(title_text='Sentiment score',range=[-1.05,1.05],secondary_y=True,showgrid=False)
-    fig.update_xaxes(title='Window end (IST)',tickformat='%d %b %H:%M')
-    fig.update_layout(height=365,margin=dict(l=15,r=15,t=20,b=20),paper_bgcolor='white',plot_bgcolor='white',font=dict(size=13,color='#334155'),legend=dict(orientation='h',y=1.12),hovermode='x unified')
-    st.plotly_chart(fig,use_container_width=True)
+    fig.update_xaxes(title='Window end (IST)',tickformat='%d %b %H:%M',rangeslider=dict(visible=False))
+    fig.update_layout(height=365,margin=dict(l=15,r=15,t=20,b=20),paper_bgcolor='white',plot_bgcolor='white',font=dict(size=13,color='#334155'),legend=dict(orientation='h',y=1.12),hovermode='x unified',dragmode='zoom')
+    st.plotly_chart(fig,use_container_width=True,config={'scrollZoom':True,'displayModeBar':True,'doubleClick':'reset','modeBarButtonsToRemove':['lasso2d','select2d']})
     if not symbol: st.caption('Select a company to load its price and sentiment history.')
     elif s.empty: st.info('No stock windows for this company.')
     if symbol and j.empty: st.info('No integrated Gold windows yet. Stock price is still displayed if available.')
@@ -363,10 +402,7 @@ def audit_view():
     out=pd.DataFrame(index=raw.index)
     for k,v in mapping.items(): out[k]=raw[v] if v else pd.NA
     for c in ('started_at','completed_at'):
-        def convert(v):
-            if pd.isna(v): return pd.NaT
-            t=pd.Timestamp(v); return t.tz_localize(IST) if t.tzinfo is None else t.tz_convert(IST)
-        out[c]=pd.to_datetime(out[c].map(convert),utc=True).dt.tz_convert(IST)
+        out[c]=pd.to_datetime(out[c].map(to_ist_display),utc=True).dt.tz_convert(IST)
     if not mapping['duration']:
         out['duration']=(out.completed_at-out.started_at).dt.total_seconds(); unit='seconds (derived)'
     elif mapping['duration'].endswith('_ms'): unit='ms'
@@ -417,8 +453,10 @@ with dashboard:
         with st.container(border=True):
             heading('Stock Price Tracker','Latest completed window per company · IST')
             v=s.sort_values('window_end').drop_duplicates('symbol',keep='last').sort_values('symbol')
-            v=v[['symbol','price_last','price_change_pct','day_change_pct','tick_count','window_end']].copy(); v['window_end']=v.window_end.map(fmt_time)
-            v.columns=['Ticker','Last price (₹)','Window change %','Day change %','Ticks','Window end (IST)']
+            v=v[['symbol','price_last','price_change_pct','day_change_pct','tick_count','window_end','computed_at']].copy()
+            v['window_end']=v.window_end.map(fmt_time)
+            v['computed_at']=v.computed_at.map(fmt_computed_at)
+            v.columns=['Ticker','Last price (₹)','Window change %','Day change %','Ticks','Window end (IST)','Computed at (IST)']
             st.dataframe(v,hide_index=True,use_container_width=True,height=430,column_config={'Last price (₹)':st.column_config.NumberColumn(format='₹ %.2f'),'Window change %':st.column_config.NumberColumn(format='%.3f%%'),'Day change %':st.column_config.NumberColumn(format='%.3f%%')})
     a,b=st.columns(2)
     with a:
@@ -461,3 +499,5 @@ with analytics:
             st.info('Select a company above to view its news.')
 with audit:
     audit_view()
+
+# PostgreSQL/Gold timestamps are UTC; naive values are UTC and display once in IST.

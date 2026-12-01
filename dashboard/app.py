@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -29,6 +30,31 @@ try:
     import psycopg
 except ImportError:
     psycopg = None
+
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def to_ist_display(value):
+    """Convert stored timestamps to IST for display only."""
+    if pd.isna(value):
+        return pd.NaT
+
+    timestamp = pd.Timestamp(value)
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.tz_localize("UTC")
+
+    return timestamp.tz_convert(IST)
+
+
+def to_computed_at_ist(value):
+    """Display computed_at as its stored wall-clock time in Asia/Kolkata."""
+    if pd.isna(value):
+        return pd.NaT
+
+    timestamp = pd.Timestamp(value)
+    timestamp = timestamp.tz_localize(None) if timestamp.tzinfo is not None else timestamp
+    return timestamp.tz_localize(IST)
 
 
 # ---------------------------------------------------------------------
@@ -212,7 +238,7 @@ def get_connection():
         user=PG_USER,
         password=PG_PASSWORD,
         connect_timeout=8,
-        options="-c timezone=Asia/Kolkata",
+        options="-c timezone=UTC",
     )
 
 
@@ -357,14 +383,18 @@ def make_price_sentiment_chart(df: pd.DataFrame, symbol: str):
         ))
 
     fig.update_layout(
-        height=300, margin=dict(l=8, r=8, t=12, b=8),
+        height=300, margin=dict(l=8, r=8, t=12, b=8), dragmode="zoom",
         paper_bgcolor="white", plot_bgcolor="white",
         font=dict(family="DM Sans", color="#617087", size=11),
         legend=dict(orientation="h", y=1.12, x=0), hovermode="x unified",
         xaxis=dict(title="Time", showgrid=True, gridcolor="#edf1f6"),
         yaxis=dict(title="Stock price (₹)", showgrid=True, gridcolor="#edf1f6", tickformat=",.2f"),
     )
-    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+    st.plotly_chart(
+        fig, use_container_width=True,
+        config={"scrollZoom": True, "displayModeBar": True,
+                "doubleClick": "reset", "modeBarButtonsToRemove": ["lasso2d", "select2d"]},
+    )
 
     # Sentiment is displayed as its own trend, matching the supplied reference.
     sentiment_plot = plot.dropna(subset=["avg_sentiment"]).copy()
@@ -378,14 +408,18 @@ def make_price_sentiment_chart(df: pd.DataFrame, symbol: str):
         ))
         sentiment_fig.add_hline(y=0, line_color="#aab5c4", line_dash="dot")
         sentiment_fig.update_layout(
-            height=170, margin=dict(l=8, r=8, t=4, b=8),
+            height=170, margin=dict(l=8, r=8, t=4, b=8), dragmode="zoom",
             paper_bgcolor="white", plot_bgcolor="white",
             font=dict(family="DM Sans", color="#617087", size=10),
             showlegend=False,
-            xaxis=dict(title="Time", showgrid=False),
-            yaxis=dict(title="Sentiment", range=[-1, 1], showgrid=True, gridcolor="#edf1f6"),
+            xaxis=dict(showgrid=True, gridcolor="#edf1f6", title="Time"),
+            yaxis=dict(range=[-1.05, 1.05], showgrid=True, gridcolor="#edf1f6", title="Sentiment"),
         )
-        st.plotly_chart(sentiment_fig, use_container_width=True, config={"displayModeBar": False})
+        st.plotly_chart(
+            sentiment_fig, use_container_width=True,
+            config={"scrollZoom": True, "displayModeBar": True,
+                    "doubleClick": "reset", "modeBarButtonsToRemove": ["lasso2d", "select2d"]},
+        )
 
 
 # ---------------------------------------------------------------------
@@ -447,16 +481,20 @@ except Exception as exc:
     )
     st.stop()
 
-# Normalize timestamps and numeric fields
+# Normalize timestamps for display only. Stored PostgreSQL/Gold values are unchanged.
 for frame, cols in [
     (news_df, ["published_at", "processed_at"]),
-    (stock_df, ["window_start", "window_end", "computed_at"]),
-    (joined_df, ["window_start", "window_end", "latest_news_time", "computed_at"]),
+    (stock_df, ["window_start", "window_end"]),
+    (joined_df, ["window_start", "window_end", "latest_news_time"]),
     (alerts_df, ["window_start", "created_at"]),
 ]:
     for col in cols:
         if col in frame.columns:
-            frame[col] = pd.to_datetime(frame[col], errors="coerce")
+            frame[col] = frame[col].map(to_ist_display)
+
+for frame in (stock_df, joined_df):
+    if "computed_at" in frame.columns:
+        frame["computed_at"] = frame["computed_at"].map(to_computed_at_ist)
 
 for frame, cols in [
     (news_df, ["sentiment_score", "positive_score", "negative_score", "neutral_score"]),
@@ -544,7 +582,10 @@ with news_col:
             symbol = str(row.get("symbol") or "")
             label = str(row.get("sentiment") or sentiment_label(row.get("sentiment_score")))
             published = row.get("published_at")
-            published_text = published.strftime("%d %b %Y · %I:%M %p") if pd.notna(published) else "Time unavailable"
+            published_text = (
+                published.strftime("%d %b %Y · %I:%M %p IST")
+                if pd.notna(published) else "Time unavailable"
+            )
             st.markdown(
                 f'<div class="news-item"><div class="news-head">{headline}</div>'
                 f'<div class="news-meta">{symbol} &nbsp;·&nbsp; {source} &nbsp;·&nbsp; {published_text}'
@@ -560,20 +601,31 @@ with stock_col:
         show_empty("No stock metrics are available.")
     else:
         latest_stock = (
-            selected_stock.sort_values("window_start")
+            selected_stock.sort_values("window_end")
             .groupby("symbol", as_index=False).tail(1)
             .sort_values("symbol")
         )
         display = latest_stock[[
-            c for c in ["symbol", "price_last", "price_change_pct", "day_change_pct", "tick_count", "window_start"]
+            c for c in ["symbol", "price_last", "price_change_pct", "day_change_pct", "tick_count", "window_end", "computed_at"]
             if c in latest_stock.columns
         ]].copy()
         rename = {
             "symbol": "Ticker", "price_last": "Last price (₹)",
             "price_change_pct": "Window change %", "day_change_pct": "Day change %",
-            "tick_count": "Ticks", "window_start": "Window",
+            "tick_count": "Ticks", "window_end": "Window end (IST)",
+            "computed_at": "Computed at (IST)",
         }
         display = display.rename(columns=rename)
+        if "Window end (IST)" in display.columns:
+            display["Window end (IST)"] = display["Window end (IST)"].map(
+                lambda value: value.strftime("%d %b %Y, %H:%M:%S IST")
+                if pd.notna(value) else "—"
+            )
+        if "Computed at (IST)" in display.columns:
+            display["Computed at (IST)"] = display["Computed at (IST)"].map(
+                lambda value: value.strftime("%d %b %Y, %H:%M:%S IST")
+                if pd.notna(value) else "—"
+            )
         st.dataframe(
             display, use_container_width=True, hide_index=True,
             column_config={
@@ -581,7 +633,8 @@ with stock_col:
                 "Window change %": st.column_config.NumberColumn(format="%.3f%%"),
                 "Day change %": st.column_config.NumberColumn(format="%.3f%%"),
                 "Ticks": st.column_config.NumberColumn(format="%d"),
-                "Window": st.column_config.DatetimeColumn(format="DD MMM, HH:mm"),
+                "Window end (IST)": st.column_config.DatetimeColumn(format="DD MMM, HH:mm"),
+                "Computed at (IST)": st.column_config.DatetimeColumn(format="DD MMM, HH:mm"),
             },
         )
     st.markdown("</div>", unsafe_allow_html=True)
@@ -671,11 +724,17 @@ with st.expander(f"⚠️ Gold alerts ({len(selected_alerts)})", expanded=False)
             "alert_message": "Reason", "sentiment_score": "Sentiment",
             "price_change_pct": "Price change %", "created_at": "Created at",
         })
+        for column in ("Window", "Created at"):
+            if column in alert_view.columns:
+                alert_view[column] = alert_view[column].map(
+                    lambda value: value.strftime("%d %b %Y, %H:%M IST")
+                    if pd.notna(value) else "—"
+                )
         st.dataframe(alert_view, use_container_width=True, hide_index=True)
 
 st.markdown(
     f'<div class="small-muted" style="text-align:center;padding:18px 0 4px;">'
     f'FinTel · Gold V4 PostgreSQL Dashboard · {PG_DB}.{PG_SCHEMA} · '
-    f'Refreshed {datetime.now().astimezone().strftime("%d %b %Y, %I:%M:%S %p")}</div>',
+    f'Refreshed {datetime.now(IST).strftime("%d %b %Y, %I:%M:%S %p IST")}</div>',
     unsafe_allow_html=True,
 )
