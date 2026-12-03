@@ -18,8 +18,7 @@ from __future__ import annotations
  
 import os
 from pathlib import Path
-from datetime import datetime
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta, timezone
 from html import escape
 from plotly.subplots import make_subplots
  
@@ -27,6 +26,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
+from zoneinfo import ZoneInfo
  
 try:
     import psycopg
@@ -235,7 +235,7 @@ IST = ZoneInfo('Asia/Kolkata')
 
 
 def to_ist_display(value):
-    """Convert stored timestamps to IST for display only; UTC-naive values are UTC."""
+    """Convert stored UTC timestamps to IST for display."""
     if pd.isna(value):
         return pd.NaT
 
@@ -247,7 +247,7 @@ def to_ist_display(value):
 
 
 def to_computed_at_ist(value):
-    """Display computed_at as its stored wall-clock time in Asia/Kolkata."""
+    """Display computed_at as a stored wall-clock IST value."""
     if pd.isna(value):
         return pd.NaT
 
@@ -293,7 +293,7 @@ def fmt_time(v):
     t = pd.Timestamp(v)
     if t.tzinfo is None:
         t = t.tz_localize('UTC').tz_convert(IST)
-    elif str(t.tzinfo) != 'Asia/Kolkata':
+    else:
         t = t.tz_convert(IST)
     return t.strftime('%d %b %Y, %H:%M:%S') + ' IST'
 
@@ -304,13 +304,48 @@ def fmt_computed_at(v):
     t = pd.Timestamp(v)
     if t.tzinfo is None:
         t = t.tz_localize(IST)
-    elif str(t.tzinfo) != 'Asia/Kolkata':
+    else:
         t = t.tz_convert(IST)
     return t.strftime('%d %b %Y, %H:%M:%S') + ' IST'
 
 
 def fmt_window(a,b):
     return f'{fmt_time(a)} → {fmt_time(b)}'
+
+
+TIME_RANGES = {
+    '15M': timedelta(minutes=15),
+    '30M': timedelta(minutes=30),
+    '1H': timedelta(hours=1),
+    '1D': timedelta(days=1),
+    '1W': timedelta(days=7),
+}
+
+
+def filter_by_time_range(df, timestamp_column, range_key, reference_time=None):
+    """Filter a DataFrame to a rolling range ending at the latest visible timestamp."""
+    if df.empty or timestamp_column not in df:
+        return df.copy(), None, None
+
+    filtered = df.copy()
+    timestamps = pd.to_datetime(filtered[timestamp_column], errors='coerce')
+    timestamps = timestamps.dt.tz_localize(IST) if timestamps.dt.tz is None else timestamps.dt.tz_convert(IST)
+    filtered[timestamp_column] = timestamps
+
+    if reference_time is None:
+        reference_time = timestamps.max()
+    else:
+        reference_time = pd.Timestamp(reference_time)
+        if reference_time.tzinfo is None:
+            reference_time = reference_time.tz_localize(IST)
+        else:
+            reference_time = reference_time.tz_convert(IST)
+
+    if pd.isna(reference_time):
+        return filtered, None, None
+
+    cutoff = reference_time - TIME_RANGES.get(range_key, TIME_RANGES['1D'])
+    return filtered[timestamps >= cutoff].copy(), cutoff, reference_time
 
 
 def kpis(items):
@@ -343,7 +378,7 @@ def news_feed(df, height=430):
     st.markdown(f'<div style="max-height:{height}px;overflow-y:auto;padding-right:9px">'+''.join(parts)+'</div>',unsafe_allow_html=True)
 
 
-def chart(stock, joined, symbol):
+def chart(stock, joined, symbol, cutoff=None, reference_time=None):
     fig=make_subplots(specs=[[{'secondary_y':True}]])
     s=stock.sort_values('window_end') if not stock.empty else stock
     j=joined.sort_values('window_end') if not joined.empty else joined
@@ -354,7 +389,7 @@ def chart(stock, joined, symbol):
     fig.add_trace(go.Scatter(x=j.get('window_end',[]),y=j.get('avg_sentiment',[]),name='Associated news sentiment',mode='lines+markers',line=dict(color='#dc8b24',width=2),text=j.get('headline_hover',[]),hovertemplate='%{text}<br>Sentiment: %{y:.3f}<extra></extra>',connectgaps=False),secondary_y=True)
     fig.update_yaxes(title_text='Stock price (₹)',secondary_y=False,gridcolor='#e7edf5')
     fig.update_yaxes(title_text='Sentiment score',range=[-1.05,1.05],secondary_y=True,showgrid=False)
-    fig.update_xaxes(title='Window end (IST)',tickformat='%d %b %H:%M',rangeslider=dict(visible=False))
+    fig.update_xaxes(title='Window end (IST)',tickformat='%d %b %H:%M',rangeslider=dict(visible=False), range=[cutoff, reference_time] if cutoff is not None and reference_time is not None else None)
     fig.update_layout(height=365,margin=dict(l=15,r=15,t=20,b=20),paper_bgcolor='white',plot_bgcolor='white',font=dict(size=13,color='#334155'),legend=dict(orientation='h',y=1.12),hovermode='x unified',dragmode='zoom')
     st.plotly_chart(fig,use_container_width=True,config={'scrollZoom':True,'displayModeBar':True,'doubleClick':'reset','modeBarButtonsToRemove':['lasso2d','select2d']})
     if not symbol: st.caption('Select a company to load its price and sentiment history.')
@@ -391,7 +426,6 @@ def audit_data():
     quote=lambda x:'"'+x.replace('"','""')+'"'
     raw=read_sql(f'SELECT * FROM {quote(schema)}.{quote(name)}').copy()
     return raw,mapping,choice
-
 
 def audit_view():
     try: raw,mapping,source=audit_data()
@@ -432,10 +466,33 @@ with left:
     st.markdown('<div class="ft-header"><div class="ft-brand">FinTel</div><div class="ft-sub">REAL-TIME FINANCIAL NEWS &amp; MARKET INTELLIGENCE</div></div>',unsafe_allow_html=True)
 with right:
     st.markdown(f'<div class="ft-header"><div class="ft-live">● POSTGRESQL ONLINE</div><div class="ft-updated">Latest Gold update: {fmt_time(latest)}<br>Viewed: {fmt_time(datetime.now(IST))}</div></div>',unsafe_allow_html=True)
-a,b=st.columns([1,5])
+a,b,c=st.columns([1,4,1])
 with a:
     if st.button('Refresh data',use_container_width=True): st.cache_data.clear(); st.rerun()
 with b: st.caption('Gold V4 · 5-minute windows · India Standard Time')
+with c:
+    auto_refresh = st.toggle('Auto-refresh',value=True,key='global_auto_refresh')
+
+AUTO_REFRESH_SECONDS = 15
+
+if auto_refresh:
+    @st.fragment(run_every=f'{AUTO_REFRESH_SECONDS}s')
+    def global_auto_refresh():
+        now = datetime.now(IST)
+        last_refresh = st.session_state.get('last_auto_refresh')
+        if last_refresh is None:
+            st.session_state['last_auto_refresh'] = now
+        elif (now - last_refresh).total_seconds() >= AUTO_REFRESH_SECONDS:
+            st.session_state['last_auto_refresh'] = now
+            st.cache_data.clear()
+            st.rerun(scope='app')
+else:
+    @st.fragment(run_every=None)
+    def global_auto_refresh():
+        return
+
+global_auto_refresh()
+
 symbols=sorted(set().union(*(set(d.symbol.dropna().astype(str).str.upper()) for d in (news,stock,joined))))
 def subset(df,s): return df if not s else df[df.symbol.astype(str).str.upper()==s].copy()
 dashboard,analytics,audit=st.tabs(['Dashboard','Analytics','Audit'])
@@ -474,11 +531,35 @@ with dashboard:
         with st.expander(f'Gold alerts ({len(flagged)})'):
             st.dataframe(flagged[['symbol','window_end','latest_headline','alert_reason']].assign(window_end=lambda x:x.window_end.map(fmt_time)),hide_index=True,use_container_width=True)
 with analytics:
-    symbol=st.selectbox('Select company',['']+symbols,format_func=lambda x:x or 'Choose a company…',key='analytics_company')
-    ss=subset(stock,symbol) if symbol else stock.iloc[:0]; jj=subset(joined,symbol) if symbol else joined.iloc[:0]; nn=subset(news,symbol) if symbol else news.iloc[:0]
+    company_col,time_col=st.columns([1,1])
+    with company_col:
+        symbol=st.selectbox('Select company',['']+symbols,format_func=lambda x:x or 'Choose a company…',key='analytics_company')
+    with time_col:
+        st.markdown('<div style="height:1px"></div>',unsafe_allow_html=True)
+        time_range=st.radio('Time range',list(TIME_RANGES.keys()),index=3,horizontal=True,key='analytics_time_range')
+
+    ss=subset(stock,symbol) if symbol else stock.iloc[:0]
+    jj=subset(joined,symbol) if symbol else joined.iloc[:0]
+    nn=subset(news,symbol) if symbol else news.iloc[:0]
+
+    reference_candidates=[]
+    for df in (ss,jj):
+        if not df.empty and 'window_end' in df:
+            valid=df['window_end'].dropna()
+            if not valid.empty:
+                reference_candidates.append(pd.Timestamp(valid.max()))
+    reference_time=max(reference_candidates) if reference_candidates else None
+
+    cutoff=None
+    if reference_time is not None:
+        ss,cutoff,reference_time=filter_by_time_range(ss,'window_end',time_range,reference_time)
+        jj,_,_=filter_by_time_range(jj,'window_end',time_range,reference_time)
+        if not nn.empty and 'published_at' in nn:
+            nn,_,_=filter_by_time_range(nn,'published_at',time_range,reference_time)
+
     with st.container(border=True):
         heading('News vs Stock Price','Blue: stock price · Orange: stored associated news sentiment · shared IST timeline')
-        chart(ss,jj,symbol)
+        chart(ss,jj,symbol,cutoff=cutoff,reference_time=reference_time)
     with st.container(border=True):
         heading('Integrated News & Price','One row per joined stock window · repeated headlines reflect Gold carry-forward logic')
         v=jj.sort_values('window_end',ascending=False)[['latest_headline','latest_sentiment_label','avg_sentiment','price_last','price_change_pct','latest_news_time','window_start','window_end','computed_at']].copy()
@@ -499,5 +580,3 @@ with analytics:
             st.info('Select a company above to view its news.')
 with audit:
     audit_view()
-
-# PostgreSQL/Gold timestamps are UTC; naive values are UTC and display once in IST.

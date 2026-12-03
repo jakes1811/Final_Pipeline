@@ -160,6 +160,8 @@ def read_kafka_stream(spark):
             STARTING_OFFSETS
         )
 
+        .option("failOnDataLoss", "false")
+
         .option(
             "maxOffsetsPerTrigger",
             MAX_OFFSETS_PER_TRIGGER

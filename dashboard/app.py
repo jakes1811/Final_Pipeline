@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
+from html import escape
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 from dotenv import load_dotenv
 
@@ -33,28 +35,47 @@ except ImportError:
 
 
 IST = ZoneInfo("Asia/Kolkata")
+ALL_TIME_COLS = (
+    "published_at", "processed_at", "window_start", "window_end",
+    "latest_news_time", "created_at", "started_at", "completed_at", "computed_at",
+)
+
+TZ_SELECT = {
+    "gold_news_sentiment": {
+        "published_at": "Asia/Kolkata",
+        "processed_at": "Asia/Kolkata",
+        "created_at": "Asia/Kolkata",
+    },
+    "gold_stock_metrics": {
+        "window_start": "UTC",
+        "window_end": "UTC",
+        "computed_at": "UTC",
+    },
+    "gold_sentiment_price": {
+        "window_start": "UTC",
+        "window_end": "UTC",
+        "computed_at": "Asia/Kolkata",
+        "latest_news_time": "Asia/Kolkata",
+    },
+    "gold_alerts": {
+        "window_start": "UTC",
+        "window_end": "UTC",
+        "created_at": "Asia/Kolkata",
+        "computed_at": "UTC",
+    },
+}
 
 
-def to_ist_display(value):
-    """Convert stored timestamps to IST for display only."""
+def fmt_time(value):
+    """Format every dashboard timestamp in IST; naive values are local IST wall-clock."""
     if pd.isna(value):
-        return pd.NaT
-
+        return "—"
     timestamp = pd.Timestamp(value)
     if timestamp.tzinfo is None:
-        timestamp = timestamp.tz_localize("UTC")
-
-    return timestamp.tz_convert(IST)
-
-
-def to_computed_at_ist(value):
-    """Display computed_at as its stored wall-clock time in Asia/Kolkata."""
-    if pd.isna(value):
-        return pd.NaT
-
-    timestamp = pd.Timestamp(value)
-    timestamp = timestamp.tz_localize(None) if timestamp.tzinfo is not None else timestamp
-    return timestamp.tz_localize(IST)
+        timestamp = timestamp.tz_localize(IST)
+    else:
+        timestamp = timestamp.tz_convert(IST)
+    return timestamp.strftime("%d %b %Y, %I:%M:%S %p IST")
 
 
 # ---------------------------------------------------------------------
@@ -248,48 +269,64 @@ def read_sql(query: str, params: tuple = ()) -> pd.DataFrame:
         return pd.read_sql_query(query, conn, params=params)
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def table_columns(name: str) -> list[str]:
+    frame = read_sql(
+        "SELECT column_name "
+        "FROM information_schema.columns "
+        "WHERE table_schema=%s AND table_name=%s "
+        "ORDER BY ordinal_position",
+        (PG_SCHEMA, name),
+    )
+    return frame["column_name"].tolist()
+
+
 def table(name: str) -> str:
+    """Return a quoted schema-qualified PostgreSQL table identifier."""
     return f'"{PG_SCHEMA}"."{name}"'
+
+
+def build_select(name: str) -> str:
+    """Build a quoted, timezone-neutralized SELECT for all existing table columns."""
+    tzmap = TZ_SELECT.get(name, {})
+    parts = []
+    for column in table_columns(name):
+        quoted = '"' + column.replace('"', '""') + '"'
+        if column in tzmap:
+            parts.append(f'{quoted} AT TIME ZONE \'{tzmap[column]}\' AS {quoted}')
+        else:
+            parts.append(quoted)
+    if not parts:
+        raise RuntimeError(f"No columns discovered for {table(name)}")
+    return f'SELECT {", ".join(parts)} FROM {table(name)}'
 
 
 def load_dashboard_data():
     news = read_sql(
         f"""
-        SELECT article_id, symbol, headline, source, published_at, sentiment,
-               sentiment_score, positive_score, negative_score, neutral_score, processed_at
-        FROM {table("gold_news_sentiment")}
-        ORDER BY published_at DESC NULLS LAST
+        {build_select("gold_news_sentiment")}
+        ORDER BY "published_at" DESC NULLS LAST
         LIMIT 1500
         """
     )
     stock = read_sql(
         f"""
-        SELECT symbol, window_start, window_end, price_first, price_last,
-               price_high, price_low, price_change_pct, price_range_pct,
-               day_change_pct, tick_count, computed_at
-        FROM {table("gold_stock_metrics")}
-        ORDER BY window_start DESC
+        {build_select("gold_stock_metrics")}
+        ORDER BY "window_start" DESC
         LIMIT 5000
         """
     )
     joined = read_sql(
         f"""
-        SELECT symbol, window_start, window_end, article_count, avg_sentiment,
-               min_sentiment, latest_headline, latest_sentiment_label,
-               latest_news_time, price_first, price_last, price_high, price_low,
-               price_change_pct, price_range_pct, day_change_pct, tick_count,
-               alert_flag, alert_reason, computed_at
-        FROM {table("gold_sentiment_price")}
-        ORDER BY window_start DESC
+        {build_select("gold_sentiment_price")}
+        ORDER BY "window_start" DESC
         LIMIT 5000
         """
     )
     alerts = read_sql(
         f"""
-        SELECT symbol, window_start, alert_type, alert_message,
-               sentiment_score, price_change_pct, created_at
-        FROM {table("gold_alerts")}
-        ORDER BY created_at DESC
+        {build_select("gold_alerts")}
+        ORDER BY "created_at" DESC
         LIMIT 100
         """
     )
@@ -330,96 +367,126 @@ def show_empty(message: str):
     st.markdown(f'<div class="small-muted">{message}</div>', unsafe_allow_html=True)
 
 
-def make_price_sentiment_chart(df: pd.DataFrame, symbol: str):
-    """Price line with sentiment-coloured news markers from joined Gold windows."""
-    if df.empty:
-        show_empty("No joined stock/news windows are available for this selection yet.")
+def make_price_sentiment_chart(stock, joined, news, symbol, cutoff=None, reference_time=None):
+    """Correlate stock windows, as-of sentiment, and individual classified news."""
+    if not symbol:
+        show_empty("Select a company…")
         return
 
-    plot = df.sort_values("window_start").copy()
-    plot["window_start"] = pd.to_datetime(plot["window_start"], errors="coerce")
-    plot = plot.dropna(subset=["window_start", "price_last"])
-    if plot.empty:
-        show_empty("No valid price windows are available.")
-        return
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
 
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(
-        x=plot["window_start"], y=plot["price_last"],
-        name="Stock price (₹)", mode="lines+markers",
-        line=dict(color="#2678bd", width=2.8), marker=dict(size=5, color="#2678bd"),
-        hovertemplate="Time: %{x}<br>Price: ₹%{y:,.2f}<extra></extra>",
-    ))
-
-    # A marker is shown only where Gold has a joined news window.
-    if "article_count" in plot.columns:
-        news_rows = plot[pd.to_numeric(plot["article_count"], errors="coerce").fillna(0) > 0].copy()
+    if not stock.empty:
+        stock_plot = stock.sort_values("window_end").copy()
+        stock_plot["window_end"] = pd.to_datetime(stock_plot["window_end"], errors="coerce")
+        stock_plot["price_last"] = pd.to_numeric(stock_plot["price_last"], errors="coerce")
+        stock_plot = stock_plot.dropna(subset=["window_end", "price_last"])
     else:
-        news_rows = plot.iloc[0:0].copy()
+        stock_plot = stock.copy()
 
-    if not news_rows.empty:
-        labels = (
-            news_rows.get("latest_sentiment_label",
-                          pd.Series(index=news_rows.index, dtype=object))
-            .fillna("Neutral").astype(str).str.title()
-        )
-        marker_colors = labels.map(
-            {"Positive": "#20a36b", "Negative": "#df6868", "Neutral": "#8794a7"}
-        ).fillna("#8794a7")
-        headlines = news_rows.get(
-            "latest_headline",
-            pd.Series(index=news_rows.index, dtype=object),
-        ).fillna("News headline unavailable")
-        counts = pd.to_numeric(news_rows["article_count"], errors="coerce").fillna(0).astype(int)
+    if not stock_plot.empty:
         fig.add_trace(go.Scatter(
-            x=news_rows["window_start"], y=news_rows["price_last"],
-            name="News event", mode="markers",
-            marker=dict(color=marker_colors, size=11, line=dict(color="white", width=1.5)),
-            customdata=list(zip(headlines, labels, counts)),
-            hovertemplate=("<b>%{customdata[0]}</b><br>" +
-                           "Sentiment: %{customdata[1]}<br>" +
-                           "Articles in window: %{customdata[2]}<br>" +
-                           "Price: ₹%{y:,.2f}<extra></extra>"),
-        ))
+            x=stock_plot["window_end"], y=stock_plot["price_last"],
+            name="Window close", mode="lines+markers", connectgaps=False,
+            line=dict(color="#2463eb", width=2.5),
+            marker=dict(size=5, color="#2463eb"),
+        ), secondary_y=False)
 
+    if not joined.empty:
+        joined_plot = joined.sort_values("window_end").copy()
+        joined_plot["window_end"] = pd.to_datetime(joined_plot["window_end"], errors="coerce")
+        joined_plot["avg_sentiment"] = pd.to_numeric(joined_plot["avg_sentiment"], errors="coerce")
+        joined_plot = joined_plot.dropna(subset=["window_end", "avg_sentiment"])
+    else:
+        joined_plot = joined.copy()
+
+    if not joined_plot.empty:
+        headlines = joined_plot.get("latest_headline", pd.Series("", index=joined_plot.index)).fillna("")
+        fig.add_trace(go.Scatter(
+            x=joined_plot["window_end"], y=joined_plot["avg_sentiment"],
+            name="As-of sentiment", mode="lines", line=dict(
+                shape="hv", color="#dc8b24", width=2, dash="dot"
+            ),
+            customdata=[[escape(str(headline))] for headline in headlines],
+            hovertemplate="%{customdata[0]}<br>As-of sentiment: %{y:.3f}<extra></extra>",
+        ), secondary_y=True)
+
+    class_config = (
+        ("Positive", "positive", "triangle-up", "#159b67"),
+        ("Negative", "negative", "triangle-down", "#d85b5b"),
+        ("Neutral", "neutral", "circle", "#8794a7"),
+    )
+    if not news.empty:
+        news_plot = news.copy()
+        news_plot["processed_at"] = pd.to_datetime(news_plot["processed_at"], errors="coerce")
+        news_plot["published_at"] = pd.to_datetime(news_plot["published_at"], errors="coerce")
+        news_plot["sentiment_score"] = pd.to_numeric(news_plot["sentiment_score"], errors="coerce")
+        news_plot["label"] = news_plot["sentiment"].fillna("").astype(str).str.strip().str.lower()
+        news_plot = news_plot.dropna(subset=["processed_at", "sentiment_score"])
+
+        if cutoff is not None:
+            cutoff_ts = pd.Timestamp(cutoff)
+            if cutoff_ts.tzinfo is None:
+                cutoff_ts = cutoff_ts.tz_localize(IST)
+            news_plot["processed_at"] = news_plot["processed_at"].map(
+                lambda v: v.tz_localize(IST) if pd.notna(v) and v.tzinfo is None else v
+            )
+            news_plot = news_plot[news_plot["processed_at"] >= cutoff_ts]
+        if reference_time is not None:
+            ref_ts = pd.Timestamp(reference_time)
+            if ref_ts.tzinfo is None:
+                ref_ts = ref_ts.tz_localize(IST)
+            news_plot = news_plot[news_plot["processed_at"] <= ref_ts]
+
+        for display_name, label_name, marker_symbol, marker_color in class_config:
+            rows = news_plot[news_plot["label"] == label_name]
+            if rows.empty:
+                continue
+            headlines = rows.get("headline", pd.Series("", index=rows.index)).fillna("").map(lambda v: escape(str(v)))
+            sources = rows.get("source", pd.Series("", index=rows.index)).fillna("Unknown source").map(lambda v: escape(str(v)))
+            published = [fmt_time(v) for v in rows["published_at"]]
+            available = [fmt_time(v) for v in rows["processed_at"]]
+            customdata = list(zip(headlines, sources, published, available))
+            fig.add_trace(go.Scatter(
+                x=rows["processed_at"], y=rows["sentiment_score"],
+                name=f"{display_name} news", mode="markers",
+                marker=dict(symbol=marker_symbol, size=11, color=marker_color,
+                            line=dict(color="white", width=1.5)),
+                customdata=customdata,
+                hovertemplate=(
+                    "<b>%{customdata[0]}</b><br>"
+                    "Source: %{customdata[1]}<br>"
+                    "Published: %{customdata[2]}<br>"
+                    "Available: %{customdata[3]}<br>"
+                    "Score: %{y:.2f}<extra></extra>"
+                ),
+            ), secondary_y=True)
+
+    fig.update_yaxes(title_text="Price (₹)", secondary_y=False, gridcolor="#e7edf5")
+    fig.update_yaxes(title_text="Sentiment", secondary_y=True, range=[-1.05, 1.05],
+                     tickvals=[-1, 0, 1], showgrid=False)
+    fig.update_xaxes(title="Window / news availability time (IST)", tickformat="%d %b %H:%M",
+                     range=[cutoff, reference_time] if cutoff is not None and reference_time is not None else None)
     fig.update_layout(
-        height=300, margin=dict(l=8, r=8, t=12, b=8), dragmode="zoom",
+        title=f"{symbol} · Stock price & news events",
+        height=380, margin=dict(l=15, r=15, t=55, b=20),
         paper_bgcolor="white", plot_bgcolor="white",
-        font=dict(family="DM Sans", color="#617087", size=11),
-        legend=dict(orientation="h", y=1.12, x=0), hovermode="x unified",
-        xaxis=dict(title="Time", showgrid=True, gridcolor="#edf1f6"),
-        yaxis=dict(title="Stock price (₹)", showgrid=True, gridcolor="#edf1f6", tickformat=",.2f"),
+        font=dict(size=13, color="#334155"),
+        legend=dict(orientation="h", y=1.12, x=0),
+        hovermode="closest", dragmode="zoom",
     )
     st.plotly_chart(
         fig, use_container_width=True,
         config={"scrollZoom": True, "displayModeBar": True,
                 "doubleClick": "reset", "modeBarButtonsToRemove": ["lasso2d", "select2d"]},
     )
+    st.caption("5-minute Gold windows · 1-minute slide · News markers use classification availability time (IST) · Missing windows are not interpolated · Elapsed windows may still be revised by late data.")
 
-    # Sentiment is displayed as its own trend, matching the supplied reference.
-    sentiment_plot = plot.dropna(subset=["avg_sentiment"]).copy()
-    if not sentiment_plot.empty:
-        sentiment_fig = go.Figure()
-        sentiment_fig.add_trace(go.Bar(
-            x=sentiment_plot["window_start"], y=sentiment_plot["avg_sentiment"],
-            name="Average news sentiment",
-            marker_color=["#20a36b" if value >= 0 else "#df6868" for value in sentiment_plot["avg_sentiment"]],
-            hovertemplate="Time: %{x}<br>Average sentiment: %{y:.3f}<extra></extra>",
-        ))
-        sentiment_fig.add_hline(y=0, line_color="#aab5c4", line_dash="dot")
-        sentiment_fig.update_layout(
-            height=170, margin=dict(l=8, r=8, t=4, b=8), dragmode="zoom",
-            paper_bgcolor="white", plot_bgcolor="white",
-            font=dict(family="DM Sans", color="#617087", size=10),
-            showlegend=False,
-            xaxis=dict(showgrid=True, gridcolor="#edf1f6", title="Time"),
-            yaxis=dict(range=[-1.05, 1.05], showgrid=True, gridcolor="#edf1f6", title="Sentiment"),
-        )
-        st.plotly_chart(
-            sentiment_fig, use_container_width=True,
-            config={"scrollZoom": True, "displayModeBar": True,
-                    "doubleClick": "reset", "modeBarButtonsToRemove": ["lasso2d", "select2d"]},
-        )
+    if stock.empty:
+        st.info("No stock windows for this company.")
+    if joined.empty:
+        st.info("No integrated Gold windows yet.")
+    if news.empty:
+        st.caption("No classified news in this range.")
 
 
 # ---------------------------------------------------------------------
@@ -482,19 +549,16 @@ except Exception as exc:
     st.stop()
 
 # Normalize timestamps for display only. Stored PostgreSQL/Gold values are unchanged.
-for frame, cols in [
-    (news_df, ["published_at", "processed_at"]),
-    (stock_df, ["window_start", "window_end"]),
-    (joined_df, ["window_start", "window_end", "latest_news_time"]),
-    (alerts_df, ["window_start", "created_at"]),
-]:
-    for col in cols:
+# SQL already applies table-specific IST-neutralizing timestamp conversions.
+# Python receives true IST wall-clock values and only localizes them.
+for frame in (news_df, stock_df, joined_df, alerts_df):
+    for col in ALL_TIME_COLS:
         if col in frame.columns:
-            frame[col] = frame[col].map(to_ist_display)
-
-for frame in (stock_df, joined_df):
-    if "computed_at" in frame.columns:
-        frame["computed_at"] = frame["computed_at"].map(to_computed_at_ist)
+            frame[col] = pd.to_datetime(frame[col], errors="coerce")
+            if getattr(frame[col].dt, "tz", None) is None:
+                frame[col] = frame[col].dt.tz_localize(IST)
+            else:
+                frame[col] = frame[col].dt.tz_convert(IST)
 
 for frame, cols in [
     (news_df, ["sentiment_score", "positive_score", "negative_score", "neutral_score"]),
@@ -582,10 +646,7 @@ with news_col:
             symbol = str(row.get("symbol") or "")
             label = str(row.get("sentiment") or sentiment_label(row.get("sentiment_score")))
             published = row.get("published_at")
-            published_text = (
-                published.strftime("%d %b %Y · %I:%M %p IST")
-                if pd.notna(published) else "Time unavailable"
-            )
+            published_text = fmt_time(published)
             st.markdown(
                 f'<div class="news-item"><div class="news-head">{headline}</div>'
                 f'<div class="news-meta">{symbol} &nbsp;·&nbsp; {source} &nbsp;·&nbsp; {published_text}'
@@ -617,15 +678,9 @@ with stock_col:
         }
         display = display.rename(columns=rename)
         if "Window end (IST)" in display.columns:
-            display["Window end (IST)"] = display["Window end (IST)"].map(
-                lambda value: value.strftime("%d %b %Y, %H:%M:%S IST")
-                if pd.notna(value) else "—"
-            )
+            display["Window end (IST)"] = display["Window end (IST)"].map(fmt_time)
         if "Computed at (IST)" in display.columns:
-            display["Computed at (IST)"] = display["Computed at (IST)"].map(
-                lambda value: value.strftime("%d %b %Y, %H:%M:%S IST")
-                if pd.notna(value) else "—"
-            )
+            display["Computed at (IST)"] = display["Computed at (IST)"].map(fmt_time)
         st.dataframe(
             display, use_container_width=True, hide_index=True,
             column_config={
@@ -738,3 +793,39 @@ st.markdown(
     f'Refreshed {datetime.now(IST).strftime("%d %b %Y, %I:%M:%S %p IST")}</div>',
     unsafe_allow_html=True,
 )
+
+TIME_RANGES = {
+    "15M": timedelta(minutes=15),
+    "30M": timedelta(minutes=30),
+    "1H": timedelta(hours=1),
+    "1D": timedelta(days=1),
+    "1W": timedelta(days=7),
+}
+
+def filter_by_time_range(df, timestamp_column, range_key, reference_time=None):
+    """Filter a DataFrame to an IST rolling range without re-localizing aware timestamps."""
+    if df.empty or timestamp_column not in df:
+        return df.copy(), None, None
+
+    filtered = df.copy()
+    timestamps = pd.to_datetime(filtered[timestamp_column], errors="coerce")
+    if getattr(timestamps.dt, "tz", None) is None:
+        timestamps = timestamps.dt.tz_localize(IST)
+    else:
+        timestamps = timestamps.dt.tz_convert(IST)
+    filtered[timestamp_column] = timestamps
+
+    if reference_time is None:
+        reference_time = timestamps.max()
+    else:
+        reference_time = pd.Timestamp(reference_time)
+        if reference_time.tzinfo is None:
+            reference_time = reference_time.tz_localize(IST)
+        else:
+            reference_time = reference_time.tz_convert(IST)
+
+    if pd.isna(reference_time):
+        return filtered, None, None
+
+    cutoff = reference_time - TIME_RANGES.get(range_key, TIME_RANGES["1D"])
+    return filtered[timestamps >= cutoff].copy(), cutoff, reference_time
